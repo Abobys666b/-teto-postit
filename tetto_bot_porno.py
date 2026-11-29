@@ -30,9 +30,15 @@ from aiogram.types import (
 # =============================================================================
 # НАСТРОЙКИ
 # =============================================================================
-TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TOKEN") or "8904950437:AAHUQcrqpC7hvMOhFWuu6he8mvLSfBbCTn8"
-if TOKEN == "8904950437:AAHUQcrqpC7hvMOhFWuu6he8mvLSfBbCTn8":
-    raise RuntimeError("Вставь токен бота в строку TOKEN = ...")
+# ВАЖНО: токен больше НЕ хранится в коде (старый токен был виден в репозитории —
+# отзови его через @BotFather / my.telegram.org и создай новый).
+# Задай переменную окружения BOT_TOKEN (см. .env.example) или впиши новый токен ниже.
+TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TOKEN") or ""
+if not TOKEN:
+    raise RuntimeError(
+        "Не задан токен бота. Экспортируй переменную окружения BOT_TOKEN "
+        "(например: BOT_TOKEN=123:abc python tetto_bot_porno.py) или добавь файл .env"
+    )
 
 CHANNEL_ID = -1002130614493
 ADMIN_ID = 6936783270
@@ -923,12 +929,11 @@ def build_html_report(d):
         '<div class="panel"><div class="rows">'
         '<div class="row"><span>🌙 Тихие часы</span><b>00:00 — 07:00 (Саратов)</b></div>'
         '<div class="row"><span>↪️ Ночные посты</span><b>автоперенос на 07:00</b></div>'
-        f'<div class="row"><span>🔔 Напоминание о队列</span><b>каждые 30 мин при ≤ {LOW_QUEUE_THRESHOLD}</b></div>'
+        f'<div class="row"><span>🔔 Напоминание об очереди</span><b>каждые 30 мин при ≤ {LOW_QUEUE_THRESHOLD}</b></div>'
         '</div></div>'
         f'<div class="foot">Сгенерировано <b>{generated}</b> · TETO POSTIT · neon build</div>'
         '</div>'
     )
-    body = body.replace("о队列", "об очереди")
     return (
         "<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -1125,6 +1130,13 @@ async def cmd_cleanup(message: Message):
 # =============================================================================
 # ПРИЁМ МЕДИА (дебаунс альбомов)
 # =============================================================================
+def _album_cleanup(key):
+    # гарантируем, что из ALBUMS не остаются записи с пустым списком сообщений
+    entry = ALBUMS.get(key)
+    if entry is not None and not entry.get("msgs"):
+        ALBUMS.pop(key, None)
+
+
 async def flush_album(key, state):
     try:
         await asyncio.sleep(1.6)
@@ -1209,10 +1221,14 @@ async def handle_media(message: Message, state: FSMContext):
     if message.media_group_id:
         key = (uid, message.media_group_id, is_admin)
         entry = ALBUMS.setdefault(key, {"msgs": [], "task": None})
-        entry["msgs"].append(message)
+        # не дублируем сообщение при повторной доставке апдейта
+        if not any(m.message_id == message.message_id for m in entry["msgs"]):
+            entry["msgs"].append(message)
         if entry["task"]:
             entry["task"].cancel()
-        entry["task"] = asyncio.create_task(flush_album(key, state))
+        task = asyncio.create_task(flush_album(key, state))
+        task.add_done_callback(lambda _t, k=key: _album_cleanup(k))
+        entry["task"] = task
         return
 
     item = {
@@ -1968,6 +1984,26 @@ async def user_cb(query: CallbackQuery, state: FSMContext):
     parts = query.data.split(":")
     action = parts[1] if len(parts) > 1 else ""
 
+    # защита от нажатия старых кнопок: обрабатываем только активную FSM-сессию
+    state_name = await state.get_state()
+    if action in {"anon", "nonanon"} and state_name != UserStates.choosing_anon.state:
+        return await query.answer("Эта кнопка уже неактивна. Отправь медиа заново.", show_alert=True)
+    if action == "confirm":
+        # блокировка от повторного нажатия / двойной отправки одной и той же пачки
+        if state_name != UserStates.confirming.state:
+            return await query.answer("Эта отправка уже обработана.", show_alert=True)
+        lock = getattr(user_cb, "_locks", None)
+        if lock is None:
+            lock = user_cb._locks = set()
+        if uid in lock:
+            return await query.answer("Уже отправляется, подожди…", show_alert=True)
+        lock.add(uid)
+        try:
+            await _submit_suggestion(query, state, uid, data)
+        finally:
+            lock.discard(uid)
+        return
+
     if action == "cancel":
         await state.clear()
         await query.answer("Отменено")
@@ -2005,63 +2041,66 @@ async def user_cb(query: CallbackQuery, state: FSMContext):
         await state.set_state(UserStates.confirming)
         return
 
-    if action == "confirm":
-        if await state.get_state() != UserStates.confirming.state:
-            return await query.answer("Эта отправка уже обработана.", show_alert=True)
-        is_anon = data.get("user_anon", True)
-        now = int(time.time())
-
-        def save(con):
-            cur = con.execute(
-                "INSERT INTO batches(user_id,username,is_anon,status,created_at,last_sent) VALUES(?,?,?,?,?,?)",
-                (uid, query.from_user.username, int(is_anon), "pending", now, now),
-            )
-            bid = cur.lastrowid
-            cur = con.execute(
-                """INSERT INTO sugg_posts(batch_id,caption,status,pos,chat_id,msg_ids,created_at,media_type)
-                   VALUES(?,?,?,?,?,?,?,?)""",
-                (bid, cap, "pending", 0, chat_id, json.dumps(msg_ids), now, media_type),
-            )
-            return bid, cur.lastrowid
-
-        try:
-            bid, spid = await db_run(DB_SUGG, save)
-        except sqlite3.Error:
-            logger.exception("Ошибка сохранения предложки %s", uid)
-            return await query.answer("Не удалось сохранить. Сообщи админу.", show_alert=True)
-
-        await query.answer("Отправлено!")
-        await state.clear()
-        try:
-            await query.message.edit_text("✅ Отправлено админам на рассмотрение.\nСпасибо! 🎉")
-        except TelegramBadRequest:
-            pass
-
-        author = "👻 Анонимно" if is_anon else (
-            f"👤 @{esc(query.from_user.username)}" if query.from_user.username else f"👤 ID {uid}"
-        )
-        full_cap = (
-            "📥 <b>Новая предложка</b>\n"
-            "━━━━━━━━━━━━━━━━\n"
-            f"Автор: {author}\n"
-            f"Пачка: <code>{bid}</code>\n"
-            f"Тип: {MEDIA_LABEL.get(media_type, '📦 Другое')}\n"
-        )
-        if cap:
-            full_cap += f"\n💬 Комментарий:\n{esc(cap)}"
-
-        for admin in ALL_ADMINS:
-            try:
-                if len(msg_ids) > 1:
-                    await bot.copy_messages(chat_id=admin, from_chat_id=chat_id, message_ids=msg_ids)
-                else:
-                    await bot.copy_message(chat_id=admin, from_chat_id=chat_id, message_id=msg_ids[0])
-                await bot.send_message(admin, full_cap, reply_markup=get_review_kb(bid, spid))
-            except Exception as e:
-                logger.error("Не смог отправить предложку админу %s: %s", admin, e)
-        return
-
     await query.answer("Неизвестное действие", show_alert=True)
+
+
+async def _submit_suggestion(query, state, uid, data):
+    """Обработка 'u:confirm' — сохранение заяки и пересылка админам."""
+    chat_id = data.get("user_chat_id")
+    msg_ids = data.get("user_msg_ids", [])
+    cap = data.get("user_cap", "")
+    media_type = data.get("user_media_type", "other")
+    is_anon = data.get("user_anon", True)
+    now = int(time.time())
+
+    def save(con):
+        cur = con.execute(
+            "INSERT INTO batches(user_id,username,is_anon,status,created_at,last_sent) VALUES(?,?,?,?,?,?)",
+            (uid, query.from_user.username, int(is_anon), "pending", now, now),
+        )
+        bid = cur.lastrowid
+        cur = con.execute(
+            """INSERT INTO sugg_posts(batch_id,caption,status,pos,chat_id,msg_ids,created_at,media_type)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (bid, cap, "pending", 0, chat_id, json.dumps(msg_ids), now, media_type),
+        )
+        return bid, cur.lastrowid
+
+    try:
+        bid, spid = await db_run(DB_SUGG, save)
+    except sqlite3.Error:
+        logger.exception("Ошибка сохранения предложки %s", uid)
+        return await query.answer("Не удалось сохранить. Сообщи админу.", show_alert=True)
+
+    await query.answer("Отправлено!")
+    await state.clear()
+    try:
+        await query.message.edit_text("✅ Отправлено админам на рассмотрение.\nСпасибо! 🎉")
+    except TelegramBadRequest:
+        pass
+
+    author = "👻 Анонимно" if is_anon else (
+        f"👤 @{esc(query.from_user.username)}" if query.from_user.username else f"👤 ID {uid}"
+    )
+    full_cap = (
+        "📥 <b>Новая предложка</b>\n"
+        "━━━━━━━━━━━━━━━━\n"
+        f"Автор: {author}\n"
+        f"Пачка: <code>{bid}</code>\n"
+        f"Тип: {MEDIA_LABEL.get(media_type, '📦 Другое')}\n"
+    )
+    if cap:
+        full_cap += f"\n💬 Комментарий:\n{esc(cap)}"
+
+    for admin in ALL_ADMINS:
+        try:
+            if len(msg_ids) > 1:
+                await bot.copy_messages(chat_id=admin, from_chat_id=chat_id, message_ids=msg_ids)
+            else:
+                await bot.copy_message(chat_id=admin, from_chat_id=chat_id, message_id=msg_ids[0])
+            await bot.send_message(admin, full_cap, reply_markup=get_review_kb(bid, spid))
+        except Exception as e:
+            logger.error("Не смог отправить предложку админу %s: %s", admin, e)
 
 
 # =============================================================================
@@ -2359,16 +2398,29 @@ async def rk_hide(message: Message):
 async def publish_post(post):
     pid, cap, chat_id, msg_ids_json, source, author_id, media_type = post
     msg_ids = json.loads(msg_ids_json)
-    safe_cap = esc(cap) if cap else None
 
-    if len(msg_ids) > 1:
-        await bot.copy_messages(chat_id=CHANNEL_ID, from_chat_id=chat_id, message_ids=msg_ids)
-        if safe_cap:
-            await bot.send_message(chat_id=CHANNEL_ID, text=safe_cap)
-    else:
-        await bot.copy_message(
-            chat_id=CHANNEL_ID, from_chat_id=chat_id, message_id=msg_ids[0], caption=safe_cap or None
-        )
+    # сначала проверяем, что медиа ещё доступно (автор мог удалить свои сообщения).
+    # если copy упал бы после удаления строки из posts — пост потерялся бы навсегда.
+    try:
+        if len(msg_ids) > 1:
+            copies = await bot.copy_messages(chat_id=CHANNEL_ID, from_chat_id=chat_id, message_ids=msg_ids)
+            first_msg_id = copies[0].message_id if copies else None
+        else:
+            sent = await bot.copy_message(
+                chat_id=CHANNEL_ID, from_chat_id=chat_id, message_id=msg_ids[0]
+            )
+            first_msg_id = sent.message_id
+    except Exception as e:
+        raise RuntimeError(f"Не удалось скопировать медиа в канал: {e}") from e
+
+    # подпись отправляем отдельно, чтобы не терять весь пост из-за ошибок форматирования
+    if cap:
+        for candidate in (cap, esc(cap), cap[:900]):
+            try:
+                await bot.send_message(chat_id=CHANNEL_ID, text=candidate)
+                break
+            except TelegramBadRequest:
+                continue
 
     now = int(time.time())
 
@@ -2380,7 +2432,13 @@ async def publish_post(post):
             (pid, now, source, author_id, media_type or "other", len(msg_ids), (cap or "")[:120]),
         )
     await db_run(DB_PLAN, finish)
-    await audit(0, "Пост опубликован", f"ID: <code>{pid}</code>\nТип: {MEDIA_LABEL.get(media_type or 'other')}", notify=NOTIFY_PUBLISH)
+    link = f"https://t.me/c/{str(CHANNEL_ID)[-10:]}/{first_msg_id}" if first_msg_id else "—"
+    await audit(
+        0,
+        "Пост опубликован",
+        f"ID: <code>{pid}</code>\nТип: {MEDIA_LABEL.get(media_type or 'other')}\n🔗 {link}",
+        notify=NOTIFY_PUBLISH,
+    )
 
 
 async def publisher_loop():
@@ -2442,7 +2500,9 @@ async def maintenance_loop():
 
             q = await queue_count()
             last_notify = await get_setting("last_low_notify", 0)
-            if q <= LOW_QUEUE_THRESHOLD and now - last_notify >= LOW_QUEUE_EVERY:
+            # не дёргаем админов, пока постинг на паузе
+            if not await get_setting("paused", False) \
+                    and q <= LOW_QUEUE_THRESHOLD and now - last_notify >= LOW_QUEUE_EVERY:
                 await set_setting("last_low_notify", now)
                 if q == 0:
                     txt = (
@@ -2496,20 +2556,45 @@ async def unknown_callback(query: CallbackQuery):
 # =============================================================================
 # ЗАПУСК
 # =============================================================================
+async def set_bot_commands():
+    try:
+        from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat
+
+        default_cmds = [
+            BotCommand(command="start", description="Запустить бота"),
+            BotCommand(command="help", description="Помощь"),
+        ]
+        admin_cmds = default_cmds + [
+            BotCommand(command="menu", description="Главное меню"),
+            BotCommand(command="stats", description="Статистика"),
+            BotCommand(command="report", description="HTML-отчёт"),
+            BotCommand(command="cleanup", description="Очистка базы"),
+        ]
+        await bot.set_my_commands(default_cmds, scope=BotCommandScopeAllPrivateChats())
+        for admin in ALL_ADMINS:
+            await bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(chat_id=admin))
+    except Exception:
+        logger.exception("Не удалось установить список команд")
+
+
 async def main():
     await init_db()
     moved = await reschedule_quiet_posts()
     if moved:
         logger.info("Ночных постов перенесено при старте: %s", len(moved))
+    await set_bot_commands()
     asyncio.create_task(publisher_loop())
     asyncio.create_task(maintenance_loop())
     logger.info("Бот запущен")
     await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         pass

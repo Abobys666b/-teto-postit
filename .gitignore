@@ -1,0 +1,16 @@
+# Секреты — никогда не коммитить
+.env
+*.env.local
+
+# Локальные БД и кэш (создаются ботом в рантайме)
+*.db
+*.db-wal
+*.db-shm
+stats.json
+block.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
